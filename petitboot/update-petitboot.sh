@@ -8,6 +8,7 @@ fi
 
 : "${os_name:=Linux}"
 : "${console:=hvc0}"
+: "${consoles:=${console}}"
 : "${default_console:=${consoles%%[= ]*}}"
 
 {
