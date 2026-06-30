@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e -u
+
+: "${1:?no file given}"
+
+rc=0
+
+for file
+do
+
+	test -r "${file}" || { echo 'cannot read file' >&2; rc=1; continue; }
+
+	if test -r "${file}.sig"
+	then
+		printf '%s	' "${file}.sig"
+		openssl dgst -sha256 -verify /etc/security/certificates/AIX_PSIRT_pubkey.txt -signature "${file}.sig" "${file}"
+	fi
+
+	if test -r "${file}.4Ksig"
+	then
+		printf '%s	' "${file}.4Ksig"
+		openssl dgst -sha512 -verify /etc/security/certificates/AIX_PSIRT_pubkey_4K.txt -signature "${file}.4Ksig" "${file}"
+	fi
+done
+
+exit $((rc))
