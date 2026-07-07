@@ -1,26 +1,93 @@
 #!/bin/sh
 set -e -u
 
-: "${1:?no file given}"
+usage='verify-ibm-sig [-h] [-S] directory|file...'
+#
+# This script is meant to be run on AIX only.
+#
+# OPTIONS
+#
+#  -h    show help
+#        show this help text
+#  -s    strict mode
+#        require all files to be signed, else: error
+#
+# EXIT STATUS
+#
+#  0    all found signatures were valid
+#  1    not all signatures were valid (or could not be checked)
+#  2    usage error
+#  3    no signed files found
+#
 
+cert_file=/etc/security/certificates/AIX_PSIRT_pubkey.txt
+cert_4Kfile=/etc/security/certificates/AIX_PSIRT_pubkey_4K.txt
+
+strict_mode=false
 rc=0
 
-for file
+while :
 do
-
-	test -r "${file}" || { echo 'cannot read file' >&2; rc=1; continue; }
-
-	if test -r "${file}.sig"
-	then
-		printf '%s	' "${file}.sig"
-		openssl dgst -sha256 -verify /etc/security/certificates/AIX_PSIRT_pubkey.txt -signature "${file}.sig" "${file}"
-	fi
-
-	if test -r "${file}.4Ksig"
-	then
-		printf '%s	' "${file}.4Ksig"
-		openssl dgst -sha512 -verify /etc/security/certificates/AIX_PSIRT_pubkey_4K.txt -signature "${file}.4Ksig" "${file}"
-	fi
+	case ${1-}
+	in
+		(-h|--help) echo "Usage: ${usage}"; sed -n -e '/^#!/d' -e '/^#/,/^$/s/^# \{0,1\}//p' <"$0"; exit 0 ;;
+		(-S) strict_mode=true ;;
+		(*) break ;;
+	esac
+	shift
 done
+
+test $# -gt 0 || { echo "Usage: ${usage}" >&2; exit 2; }
+
+
+proc_files() {
+	for file
+	do
+		if test -d "${file}"
+		then
+			proc_files "${file}"/*
+			continue
+		fi
+
+		test -e "${file}" || continue
+		test -f "${file}" || { printf '%s	cannot read file\n' "${file}" >&2; rc=1; continue; }
+
+		found_sig=false
+
+		if test -r "${file}.sig"
+		then
+			# could be SHA2 or SHA1
+			if _out=$(openssl dgst -sha256 -verify "${cert_file:?}" -signature "${file}.sig" "${file}" 2>&1)
+			then
+				printf '%s	sha256:%s\n' "${file}.sig" "${_out}"
+			elif _out=$(openssl dgst -sha1 -verify "${cert_file:?}" -signature "${file}.sig" "${file}" 2>&1)
+			then
+				printf '%s	sha1:%s\n' "${file}.sig" "${_out}"
+			else
+				printf '%s	%s\n' "${file}.sig" "${_out}" >&2
+				rc=1
+			fi
+			found_sig=true
+		fi
+
+		if test -r "${file}.4Ksig"
+		then
+			if _out=$(openssl dgst -sha512 -verify "${cert_4Kfile:?}" -signature "${file}.4Ksig" "${file}" 2>&1)
+			then
+				printf '%s	sha512:%s\n' "${file}.4Ksig" "${_out}"
+			else
+				printf '%s	sha512:%s\n' "${file}.4Ksig" "${_out}" >&2
+				rc=1
+			fi
+			found_sig=true
+		fi
+
+		${found_sig?} || ! ${strict_mode?} || rc=1
+	done
+}
+
+proc_files "$@"
+
+test -n "${found_sig-}" || rc=3
 
 exit $((rc))
