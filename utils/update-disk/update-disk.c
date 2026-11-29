@@ -1,0 +1,328 @@
+#define _POSIX_C_SOURCE 199309L
+
+#include <assert.h>
+#include <math.h>
+#include <stdalign.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PROGRAM "update-disk"
+#define VERSION "0.0.1"
+#define USAGE "[-h] [-V] [-v] source dest"
+
+#define MIN(a, b) (a < b ? a : b)
+
+#define FBUFSIZ 65536
+#define VERBRK do { if (verbose) { fprintf(stdout, "\n"); } } while (0)
+
+
+#if defined(__ALTIVEC__)
+
+#include <altivec.h>
+
+#define ALIGN_REQUIREMENT 16
+
+static inline off_t find_difference(const unsigned char *a, const unsigned char *b, size_t n) {
+	off_t i;
+	vector unsigned char va, vb;
+
+	assert(0 == (uintptr_t)a % ALIGN_REQUIREMENT);
+	assert(0 == (uintptr_t)b % ALIGN_REQUIREMENT);
+
+	for (i = 0; i + ALIGN_REQUIREMENT < n; i += ALIGN_REQUIREMENT) {
+		va = vec_ld(0, a+i);
+		vb = vec_ld(0, b+i);
+		if (!vec_all_eq(va, vb)) {
+			goto diff_found;
+		}
+	}
+
+  diff_found:
+	for (; i < n; ++i) {
+		if (a[i] != b[i]) {
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+#else
+
+#ifdef __alignof_is_defined
+#define ALIGN_REQUIREMENT _Alignof(unsigned int)
+#else
+#define ALIGN_REQUIREMENT 8
+#endif
+
+static inline off_t find_difference(const unsigned char *a, const unsigned char *b, size_t n) {
+	off_t i;
+	size_t n_i;
+	unsigned int *a_i, *b_i;
+
+	assert(0 == (uintptr_t)a % ALIGN_REQUIREMENT);
+	assert(0 == (uintptr_t)b % ALIGN_REQUIREMENT);
+
+	a_i = (unsigned int *)a;
+	b_i = (unsigned int *)b;
+	n_i = n / sizeof(a_i[0]);
+
+	for (i = 0; i < n_i; ++i) {
+		if (a_i[i] != b_i[i]) {
+			goto diff_found;
+		}
+	}
+
+  diff_found:
+	i *= sizeof(a_i[0]);
+
+	for (; i < n; ++i) {
+		if (a[i] != b[i]) {
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+#endif
+
+
+void help() {
+	printf("usage: %s %s\n", PROGRAM, USAGE);
+	printf("\nOPTIONS:\n");
+	printf("  -h    show this help message and exit\n");
+	printf("  -V    show the version of this program and exit\n");
+	printf("  -v    enable verbose mode, i.e. show progress\n");
+	printf("\n");
+}
+
+static struct timespec startts;
+
+void start_copy() {
+	clock_gettime(CLOCK_MONOTONIC, &startts);
+}
+
+void report_status(size_t pbytes, size_t wbytes) {
+	static const char *units[] = { "", "k", "M", "G", "T" };
+
+	struct timespec ts;
+	double runtime;
+	size_t sbytes;
+	unsigned long punit, wunit, sunit;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	runtime = (ts.tv_sec + (ts.tv_nsec / 1e9)) - (startts.tv_sec + (startts.tv_nsec / 1e9));
+
+	sbytes = (pbytes / runtime);
+
+	punit = pbytes > 0 ? MIN(4, (int)(log10(pbytes) / 3)) : 0;
+	wunit = wbytes > 0 ? MIN(4, (int)(log10(wbytes) / 3)) : 0;
+	sunit = sbytes > 0 ? MIN(4, (int)(log10(sbytes) / 3)) : 0;
+
+	fprintf(stderr, "\r%zu bytes (%.1f %sB) processed, %zu bytes (%.1f %sB) written, %.0f s, %.1f %sB/s",
+			pbytes,
+			(punit ? (pbytes/pow(1000., punit)) : pbytes), units[punit],
+			wbytes,
+			(wunit ? (wbytes/pow(1000., wunit)) : wbytes), units[wunit],
+			runtime,
+			(sunit ? (sbytes/pow(1000., sunit)) : sbytes), units[sunit]);
+	fflush(stderr);
+}
+
+int main(int argc, char *argv[]) {
+	int c;
+	_Bool verbose;
+	int error;
+	clock_t last_status;
+
+	const char *srcpath, *dstpath;
+	FILE *srcf, *dstf;
+	int dstfd;
+	off_t srcp, dstp;
+	size_t srcchars, dstchars, bwritten;
+
+#ifdef __alignas_is_defined
+	_Alignas(ALIGN_REQUIREMENT) unsigned char srcbuf[FBUFSIZ], dstbuf[FBUFSIZ];
+#else
+#warning _Alignas is not supported by this compiler, trying to hack around it...
+	unsigned char _srcbuf[FBUFSIZ+ALIGN_REQUIREMENT], _dstbuf[FBUFSIZ+ALIGN_REQUIREMENT];
+	unsigned char *srcbuf, *dstbuf;
+	srcbuf = (unsigned char *)((uintptr_t)(_srcbuf + (ALIGN_REQUIREMENT-1)) & -ALIGN_REQUIREMENT);
+	dstbuf = (unsigned char *)((uintptr_t)(_dstbuf + (ALIGN_REQUIREMENT-1)) & -ALIGN_REQUIREMENT);
+#endif
+
+	assert(0 == (uintptr_t)srcbuf % ALIGN_REQUIREMENT);
+	assert(0 == (uintptr_t)dstbuf % ALIGN_REQUIREMENT);
+
+	error = 0;
+	verbose = false;
+	last_status = 0L;
+
+	srcpath = NULL;
+	dstpath = NULL;
+	srcf = NULL;
+	dstf = NULL;
+	srcp = 0;
+	dstp = 0;
+	bwritten = 0;
+
+	/* option parsing */
+
+	while ((c = getopt(argc, argv, "hvV")) != -1) {
+		switch (c) {
+		case 'h':
+			help();
+			return 0;
+		case 'v':
+			verbose = true;
+			break;
+		case 'V':
+			printf("%s %s\n", PROGRAM, VERSION);
+			return 0;
+		case '?':
+			error = 2;
+			goto exit;
+			break;
+		}
+	}
+
+	/* positional arguments */
+	if (optind < argc) {
+		srcpath = argv[optind];
+		++optind;
+
+		if (srcpath[0] == '-' && srcpath[1] == 0) {
+			srcf = stdin;
+		} else {
+			srcf = fopen(srcpath, "rb");
+			if (NULL == srcf) {
+				perror(srcpath);
+				error = 1;
+				goto exit;
+			}
+			fseek(srcf, 0L, SEEK_SET);
+		}
+	} else {
+		error = 2;
+		goto exit;
+	}
+	if (optind < argc) {
+		dstpath = argv[optind];
+		++optind;
+
+		dstf = fopen(dstpath, "ab+");
+		if (NULL == dstf) {
+			perror(dstpath);
+			error = 1;
+			goto exit;
+		}
+		fseek(dstf, 0L, SEEK_SET);
+		dstfd = fileno(dstf);
+	} else {
+		error = 2;
+		goto exit;
+	}
+	if (optind < argc) {
+		error = 2;
+		goto exit;
+	}
+
+	start_copy();
+
+	while (!feof(srcf)) {
+		off_t i, p;
+		size_t l;
+
+		srcchars = fread(srcbuf, sizeof(srcbuf[0]), FBUFSIZ, srcf);
+		dstchars = fread(dstbuf, sizeof(dstbuf[0]), FBUFSIZ, dstf);
+
+		l = (srcchars < dstchars) ? srcchars : dstchars;
+
+#define CMPBLKSIZ 512
+		_Static_assert(0 == CMPBLKSIZ % ALIGN_REQUIREMENT);
+		for (i = 0; i < l; i += CMPBLKSIZ) {
+			size_t nbytes_in_blk = MIN(CMPBLKSIZ, l - i*CMPBLKSIZ);
+
+			if (0 <= find_difference(&srcbuf[i], &dstbuf[i], nbytes_in_blk)) {
+				ssize_t n = pwrite(dstfd, &srcbuf[i], nbytes_in_blk, (dstp + i));
+				if (0 > n) {
+					VERBRK;
+					fprintf(stderr, "error: could not write to destination file\n");
+					perror("pwrite");
+					error = 1;
+					goto exit;
+				}
+				bwritten += (size_t)n;
+			}
+		}
+
+		if (srcchars > dstchars) {
+			/* source has grown */
+			ssize_t n, m;
+			m = (sizeof(srcbuf[0]) * (srcchars - dstchars));
+			n = pwrite(fileno(dstf), &srcbuf[dstchars], m, (dstp+dstchars));
+
+			if (0 > n || (size_t)n != m) {
+				VERBRK;
+				fprintf(stderr, "error: could not write to destination file\n");
+				error = 1;
+				goto exit;
+			}
+
+			bwritten += n;
+			dstchars += n;
+		} else if (srcchars < dstchars) {
+			off_t o = (dstp + srcchars);
+			if (fflush(dstf)) {
+				VERBRK;
+				perror("fflush(dst)");
+				error = 1;
+				goto exit;
+			}
+			if (ftruncate(fileno(dstf), o)) {
+				VERBRK;
+				perror("truncate(dst)");
+				error = 1;
+				goto exit;
+			}
+			fseeko(dstf, o, SEEK_SET);
+			dstchars = srcchars;
+		}
+
+		srcp += srcchars;
+		dstp += dstchars;
+
+		if (verbose) {
+			clock_t now = clock();
+			if (0 == last_status || 1 <= (now - last_status)/CLOCKS_PER_SEC) {
+				report_status(dstp, bwritten);
+				last_status = now;
+			}
+		}
+	}
+	if (verbose) {
+		report_status(dstp, bwritten);
+		last_status = clock();
+	}
+	VERBRK;
+
+  exit:
+	if (2 == error) {
+		/* usage error */
+		fprintf(stderr, "usage: %s %s\n", PROGRAM, USAGE);
+	}
+
+	if (dstf != NULL) {
+		fclose(dstf);
+	}
+	if (srcf != NULL && srcf != stdin) {
+		fclose(srcf);
+	}
+
+	return error;
+}
