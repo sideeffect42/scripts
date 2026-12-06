@@ -11,12 +11,12 @@
 #include <unistd.h>
 
 #define PROGRAM "update-disk"
-#define VERSION "0.0.1"
+#define VERSION "0.0.2"
 #define USAGE "[-h] [-V] [-v] source dest"
 
-#define MIN(a, b) (a < b ? a : b)
-
 #define FBUFSIZ 65536
+
+#define MIN(a, b) (a < b ? a : b)
 #define VERBRK do { if (verbose) { fprintf(stdout, "\n"); } } while (0)
 
 
@@ -96,6 +96,7 @@ void help() {
 	printf("usage: %s %s\n", PROGRAM, USAGE);
 	printf("\nOPTIONS:\n");
 	printf("  -h    show this help message and exit\n");
+	printf("  -n    don't modify the output file (dry-run)\n");
 	printf("  -V    show the version of this program and exit\n");
 	printf("  -v    enable verbose mode, i.e. show progress\n");
 	printf("\n");
@@ -107,35 +108,40 @@ void start_copy() {
 	clock_gettime(CLOCK_MONOTONIC, &startts);
 }
 
-void report_status(size_t pbytes, size_t wbytes) {
-	static const char *units[] = { "", "k", "M", "G", "T" };
+void report_status(size_t pbytes, size_t wbytes, _Bool dry_run) {
+	static const char *units2[] = { "", "ki", "Mi", "Gi", "Ti" };
 
 	struct timespec ts;
 	double runtime;
+	const char *mod_string;
 	size_t sbytes;
 	unsigned long punit, wunit, sunit;
+
+	mod_string = dry_run ? "differ" : "written";
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	runtime = (ts.tv_sec + (ts.tv_nsec / 1e9)) - (startts.tv_sec + (startts.tv_nsec / 1e9));
 
-	sbytes = (pbytes / runtime);
+	sbytes = (0 < runtime) ? (pbytes / runtime) : 0;
 
 	punit = pbytes > 0 ? MIN(4, (int)(log10(pbytes) / 3)) : 0;
 	wunit = wbytes > 0 ? MIN(4, (int)(log10(wbytes) / 3)) : 0;
 	sunit = sbytes > 0 ? MIN(4, (int)(log10(sbytes) / 3)) : 0;
 
-	fprintf(stderr, "\r%zu bytes (%.1f %sB) processed, %zu bytes (%.1f %sB) written, %.0f s, %.1f %sB/s",
+	fprintf(stderr, "\r%zu bytes (%.1f %sB) processed, %zu bytes (%.1f %sB) %s, %.0f s, %.1f %sB/s",
 			pbytes,
-			(punit ? (pbytes/pow(1000., punit)) : pbytes), units[punit],
+			(punit ? (pbytes/pow(1024., punit)) : pbytes), units2[punit],
 			wbytes,
-			(wunit ? (wbytes/pow(1000., wunit)) : wbytes), units[wunit],
+			(wunit ? (wbytes/pow(1024., wunit)) : wbytes), units2[wunit],
+			mod_string,
 			runtime,
-			(sunit ? (sbytes/pow(1000., sunit)) : sbytes), units[sunit]);
+			(sunit ? (sbytes/pow(1024., sunit)) : sbytes), units2[sunit]);
 	fflush(stderr);
 }
 
 int main(int argc, char *argv[]) {
 	int c;
+	_Bool dry_run;
 	_Bool verbose;
 	int error;
 	clock_t last_status;
@@ -159,6 +165,7 @@ int main(int argc, char *argv[]) {
 	assert(0 == (uintptr_t)srcbuf % ALIGN_REQUIREMENT);
 	assert(0 == (uintptr_t)dstbuf % ALIGN_REQUIREMENT);
 
+	dry_run = false;
 	error = 0;
 	verbose = false;
 	last_status = 0L;
@@ -173,11 +180,14 @@ int main(int argc, char *argv[]) {
 
 	/* option parsing */
 
-	while ((c = getopt(argc, argv, "hvV")) != -1) {
+	while ((c = getopt(argc, argv, "hnvV")) != -1) {
 		switch (c) {
 		case 'h':
 			help();
 			return 0;
+		case 'n':
+			dry_run = true;
+			break;
 		case 'v':
 			verbose = true;
 			break;
@@ -241,16 +251,21 @@ int main(int argc, char *argv[]) {
 		srcchars = fread(srcbuf, sizeof(srcbuf[0]), FBUFSIZ, srcf);
 		dstchars = fread(dstbuf, sizeof(dstbuf[0]), FBUFSIZ, dstf);
 
-		l = (srcchars < dstchars) ? srcchars : dstchars;
+		l = MIN(srcchars, dstchars);
 
 #define CMPBLKSIZ 512
 		_Static_assert(0 == CMPBLKSIZ % ALIGN_REQUIREMENT);
 		for (i = 0; i < l; i += CMPBLKSIZ) {
 			size_t nbytes_in_blk = MIN(CMPBLKSIZ, l - i*CMPBLKSIZ);
 
-			if (0 <= find_difference(&srcbuf[i], &dstbuf[i], nbytes_in_blk)) {
-				ssize_t n = pwrite(dstfd, &srcbuf[i], nbytes_in_blk, (dstp + i));
-				if (0 > n) {
+			if (0 > find_difference(&srcbuf[i], &dstbuf[i], nbytes_in_blk)) {
+				continue;
+			}
+
+			if (!dry_run) {
+				ssize_t n;
+				n = pwrite(dstfd, &srcbuf[i], nbytes_in_blk, (dstp + i));
+				if (0 > n || n < nbytes_in_blk) {
 					VERBRK;
 					fprintf(stderr, "error: could not write to destination file\n");
 					perror("pwrite");
@@ -258,37 +273,48 @@ int main(int argc, char *argv[]) {
 					goto exit;
 				}
 				bwritten += (size_t)n;
+			} else {
+				bwritten += (size_t)nbytes_in_blk;
 			}
 		}
 
 		if (srcchars > dstchars) {
 			/* source has grown */
-			ssize_t n, m;
+			ssize_t n;
+			size_t m;
+
 			m = (sizeof(srcbuf[0]) * (srcchars - dstchars));
-			n = pwrite(fileno(dstf), &srcbuf[dstchars], m, (dstp+dstchars));
 
-			if (0 > n || (size_t)n != m) {
-				VERBRK;
-				fprintf(stderr, "error: could not write to destination file\n");
-				error = 1;
-				goto exit;
+			if (!dry_run) {
+				n = pwrite(dstfd, &srcbuf[dstchars], m, (dstp+dstchars));
+				if (0 > n || (size_t)n != m) {
+					VERBRK;
+					fprintf(stderr, "error: could not write to destination file\n");
+					error = 1;
+					goto exit;
+				}
+			} else {
+				n = m;
 			}
 
-			bwritten += n;
-			dstchars += n;
+			bwritten += (size_t)n;
+			dstchars += (size_t)n;
 		} else if (srcchars < dstchars) {
-			off_t o = (dstp + srcchars);
-			if (fflush(dstf)) {
-				VERBRK;
-				perror("fflush(dst)");
-				error = 1;
-				goto exit;
-			}
-			if (ftruncate(fileno(dstf), o)) {
-				VERBRK;
-				perror("truncate(dst)");
-				error = 1;
-				goto exit;
+			off_t o;
+			o = (dstp + srcchars);
+			if (!dry_run) {
+				if (fflush(dstf)) {
+					VERBRK;
+					perror("fflush(dst)");
+					error = 1;
+					goto exit;
+				}
+				if (ftruncate(dstfd, o)) {
+					VERBRK;
+					perror("truncate(dst)");
+					error = 1;
+					goto exit;
+				}
 			}
 			fseeko(dstf, o, SEEK_SET);
 			dstchars = srcchars;
@@ -298,15 +324,16 @@ int main(int argc, char *argv[]) {
 		dstp += dstchars;
 
 		if (verbose) {
-			clock_t now = clock();
+			clock_t now;
+			now = clock();
 			if (0 == last_status || 1 <= (now - last_status)/CLOCKS_PER_SEC) {
-				report_status(dstp, bwritten);
+				report_status(dstp, bwritten, dry_run);
 				last_status = now;
 			}
 		}
 	}
 	if (verbose) {
-		report_status(dstp, bwritten);
+		report_status(dstp, bwritten, dry_run);
 		last_status = clock();
 	}
 	VERBRK;
