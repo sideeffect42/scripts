@@ -1,4 +1,17 @@
-#define _POSIX_C_SOURCE 199309L
+/**
+ * compile using:
+ *   cc -O3 -std=c99 -DNDEBUG=1 -o update-disk update-disk.c
+ *
+ */
+
+/* enable clock_gettime, fseeko, fileno */
+#define _POSIX_C_SOURCE 200112L
+
+/* enable large file support */
+#define _LARGEFILE_SOURCE 1
+#define _FILE_OFFSET_BITS 64
+/* define for enabling large file support on AIX */
+#define _LARGE_FILES 1
 
 #include <assert.h>
 #include <math.h>
@@ -215,7 +228,7 @@ int main(int argc, char *argv[]) {
 				error = 1;
 				goto exit;
 			}
-			fseek(srcf, 0L, SEEK_SET);
+			fseeko(srcf, 0, SEEK_SET);
 		}
 	} else {
 		error = 2;
