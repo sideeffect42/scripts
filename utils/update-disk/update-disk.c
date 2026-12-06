@@ -4,7 +4,7 @@
  *
  */
 
-/* enable clock_gettime, fseeko, fileno */
+/* enable clock_gettime, fseeko */
 #define _POSIX_C_SOURCE 200112L
 
 /* enable large file support */
@@ -14,6 +14,7 @@
 #define _LARGE_FILES 1
 
 #include <assert.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdalign.h>
 #include <stdbool.h>
@@ -24,7 +25,7 @@
 #include <unistd.h>
 
 #define PROGRAM "update-disk"
-#define VERSION "0.0.2"
+#define VERSION "0.1.0"
 #define USAGE "[-h] [-V] [-v] source dest"
 
 #define FBUFSIZ 65536
@@ -240,14 +241,18 @@ int main(int argc, char *argv[]) {
 		dstpath = argv[optind];
 		++optind;
 
-		dstf = fopen(dstpath, "ab+");
+		dstfd = open(dstpath, O_RDWR | O_CREAT, 0666);
+		if (0 > dstfd) {
+			perror(dstpath);
+			error = 1;
+			goto exit;
+		}
+		dstf = fdopen(dstfd, "r+b");
 		if (NULL == dstf) {
 			perror(dstpath);
 			error = 1;
 			goto exit;
 		}
-		fseek(dstf, 0L, SEEK_SET);
-		dstfd = fileno(dstf);
 	} else {
 		error = 2;
 		goto exit;
