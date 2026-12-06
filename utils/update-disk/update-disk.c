@@ -35,6 +35,8 @@
 
 #if defined(__ALTIVEC__)
 
+#warning Enabling AltiVec optimizations.
+
 #include <altivec.h>
 
 #define ALIGN_REQUIREMENT 16
